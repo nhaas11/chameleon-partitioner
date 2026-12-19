@@ -2,6 +2,8 @@
 
 See and change your disks: partitions, free space, LVM, RAID, encryption and Btrfs, with the health of each drive, in one window made for openSUSE Tumbleweed, Slowroll and Leap 16.
 
+The window is built with Kirigami, like KDE's own apps, and follows your Plasma colours: your drives on the left, the selected one on the right in rounded cards.
+
 Part of [Chameleon Tweaks](https://github.com/nhaas11/chameleon-tweaks): small, separate apps for everyday system settings.
 
 **Nothing is written until you say so.** Every change is only planned at first: the window shows the result, and you can undo it. **Apply Changes** lists every step that will run, marks the ones that erase data in red, and asks you to confirm.
@@ -34,6 +36,8 @@ Double-click a partition that holds LVM, RAID or Btrfs to jump to it.
 
 New filesystems are yours: you can save files on them without `sudo`. FAT, exFAT and NTFS are mounted with your user as owner; for ext4, XFS and Btrfs the top folder is given to you once it's created.
 
+Buttons that can't be used for the selected row say why when you rest the pointer on them.
+
 Anything that's in use is protected: a partition that is mounted, used as swap, or holds a mounted LVM volume, RAID array or encrypted volume can't be formatted or deleted until you plan an Unmount first. The folders the system needs (/, /home, /boot and the like) can't be unmounted; to change the disk the system runs from, start from a live USB. Network shares are never shown.
 
 ## How it works
@@ -52,7 +56,7 @@ Then open **Chameleon Partitioner** from the application menu.
 
 ## Run from the source folder
 
-Needs `python3-PyQt6` (on Tumbleweed `python313-PyQt6`), `libstorage-ng-python3`, `smartmontools` and `polkit`:
+Needs `python3-PyQt6` (on Tumbleweed `python313-PyQt6`), Kirigami (`kf6-kirigami-imports`, `kf6-qqc2-desktop-style`, `qt6-declarative-imports`), `libstorage-ng-python3`, `smartmontools` and `polkit`:
 
     python3 chameleon_partitioner.py
 
@@ -65,7 +69,7 @@ A layout of a real computer can be saved with libstorage-ng's own tool, `sudo /u
 
 In this preview, changes can be planned and the steps shown, but not applied.
 
-Tests (no root needed, no disk is touched; nothing is ever applied):
+Tests (no root needed, no disk is touched; nothing is ever applied). The window tests open the window offscreen on the made-up layout:
 
     python3 -m unittest discover -s tests
 
