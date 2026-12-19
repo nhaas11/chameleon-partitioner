@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Chameleon Partitioner
+GenericName=Partition Editor
+Comment=Partition and format disks, build RAID arrays and LVM, and check drive health
+Exec=chameleon-partitioner
+Icon=chameleon-partitioner
+Terminal=false
+Categories=System;Filesystem;Qt;
+Keywords=disk;partition;partitioner;format;btrfs;lvm;raid;mdadm;luks;encryption;smart;health;storage;

@@ -1,0 +1,1301 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Chameleon Partitioner helper: reads the disk layout with libstorage-ng.
+
+Started by the window through pkexec (as root), it stays running for the
+session and answers one JSON request per line on stdin with one JSON reply
+per line on stdout:
+
+    {"cmd": "probe"}                       -> layout of the disks, planned changes, steps
+    {"cmd": "health", "disk": "/dev/sda"}  -> drive health from smartctl
+    {"cmd": "health_all"}                  -> one "health" reply per disk, read in the background
+    {"cmd": "change", "op": ..., "args": {...}}  plan a change (staging only)
+    {"cmd": "undo"} / {"cmd": "discard"}   forget the last / all planned changes
+    {"cmd": "commit", "confirm": true}     write the planned changes, then read the disks again
+
+A planned drive replacement is the one change libstorage-ng can't make: after
+its commit, the helper starts "mdadm --replace" itself.
+    {"cmd": "quit"}
+
+Planned changes only touch libstorage-ng's staging devicegraph. Disks are
+written only by "commit", and anything mounted or in use as swap is refused.
+
+For development and tests it can load a saved layout instead of the real
+disks, without root:
+    chameleon-partitioner-helper --devicegraph devicegraph.xml
+    chameleon-partitioner-helper --mockup mockup.xml
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import storage
+
+VERSION = "0.1"
+LIVE = True        # read live RAID state from /sys; off for saved layouts (preview, tests)
+
+
+# ---------------------------------------------------------------- reading
+
+
+class ProbeWarnings(storage.ProbeCallbacksV4):
+    """Collect probe problems instead of stopping: YaST asks, we report them and go on."""
+
+    def __init__(self):
+        super().__init__()
+        self.warnings = []
+
+    def _note(self, message, what=""):
+        text = str(message).strip()
+        if what:
+            text += f" ({str(what).strip()})"
+        if text and text not in self.warnings:
+            self.warnings.append(text)
+        return True                          # continue probing
+
+    def begin(self):
+        pass
+
+    def end(self):
+        pass
+
+    def message(self, message):
+        pass
+
+    def error(self, message, what):
+        return self._note(message, what)
+
+    def missing_command(self, message, what, command, used_features):
+        return self._note(message, what)
+
+    def ambiguity_partition_table_and_filesystem(self, message, what, name, pt_type, fs_type):
+        return self._note(message, what)
+
+    def ambiguity_partition_table_and_luks(self, message, what, name, pt_type):
+        return self._note(message, what)
+
+    def ambiguity_partition_table_and_lvm_pv(self, message, what, name, pt_type):
+        return self._note(message, what)
+
+    def unsupported_partition_table(self, message, what, name, pt_type):
+        return self._note(message, what)
+
+    def unsupported_filesystem(self, message, what, name, fs_type):
+        return self._note(message, what)
+
+
+def open_storage(devicegraph=None, mockup=None, callbacks=None):
+    """Return a probed, read-only Storage object."""
+    if devicegraph:
+        env = storage.Environment(True, storage.ProbeMode_READ_DEVICEGRAPH, storage.TargetMode_DIRECT)
+        env.set_devicegraph_filename(devicegraph)
+    elif mockup:
+        env = storage.Environment(True, storage.ProbeMode_READ_MOCKUP, storage.TargetMode_DIRECT)
+        env.set_mockup_filename(mockup)
+    else:
+        # read-write: changes can be applied; this also locks out YaST while the window is open
+        env = storage.Environment(False, storage.ProbeMode_STANDARD, storage.TargetMode_DIRECT)
+    st = storage.Storage(env)
+    if callbacks is not None:
+        st.probe(callbacks)
+    else:
+        st.probe()
+    return st
+
+
+def model_from_udev(blk):
+    """A readable model name from the udev ids, e.g. 'Samsung SSD 970 EVO 1TB'."""
+    ids = list(blk.get_udev_ids())
+    for prefix in ("nvme-", "ata-", "scsi-SATA_", "usb-", "scsi-1", "scsi-3", "scsi-"):
+        for i in ids:
+            if i.startswith(prefix) and not i.startswith("nvme-eui.") and not i.startswith("nvme-nvme."):
+                name = i[len(prefix):]
+                # ata-<model>_<serial>: drop the serial (last part)
+                if "_" in name and prefix in ("nvme-", "ata-", "scsi-SATA_", "usb-"):
+                    name = name.rsplit("_", 1)[0]
+                if prefix == "usb-":
+                    name = name.split("-0:")[0]
+                return name.replace("_", " ").strip()
+    return ""
+
+
+def mount_info(mountable):
+    if not mountable.has_mount_point():
+        return None
+    mp = mountable.get_mount_point()
+    mounted_now = False
+    if mp.exists_in_probed():
+        probed = mp.get_devicegraph().get_storage().get_probed()
+        mounted_now = bool(storage.to_mount_point(probed.find_device(mp.get_sid())).is_active())
+    return {
+        "path": mp.get_path(),
+        "active": mounted_now,                      # mounted right now
+        "planned_active": bool(mp.is_active()),     # mounted after the planned changes
+        "system": is_system_path(mp.get_path()),
+        "fstab": bool(mp.is_in_etc_fstab()),
+        "options": list(mp.get_mount_options()),
+        "by": storage.get_mount_by_name(mp.get_mount_by()),
+    }
+
+
+def in_use(device):
+    """Why `device` can't be erased now ('mounted at /home'), or '' if it can.
+
+    Always judged on the disks as they are now (the probed graph): a planned
+    mount point counts as 'active' in staging, but nothing is mounted yet."""
+    if not device.exists_in_probed():
+        return ""
+    st = device.get_devicegraph().get_storage()
+    probed, staging = st.get_probed(), st.get_staging()
+    device = probed.find_device(device.get_sid())
+    paths = []
+    for d in [device] + list(device.get_descendants(False)):
+        if storage.is_mount_point(d):
+            mp = storage.to_mount_point(d)
+            if mp.is_active():
+                # an unmount planned in staging frees it (the commit unmounts first)
+                if staging.device_exists(mp.get_sid()) and \
+                        not storage.to_mount_point(staging.find_device(mp.get_sid())).is_active():
+                    continue
+                paths.append(mp.get_path())
+    if not paths:
+        return ""
+    if paths == ["swap"]:
+        return "in use as swap"
+    return f"mounted at {min((p for p in paths if p != 'swap'), key=len)}"   # '/' rather than '/home'
+
+
+
+def is_new(device):
+    return not device.exists_in_probed()
+
+
+def is_system_path(path):
+    return path in SYSTEM_PATHS or path in ("/home", "/boot/efi") or \
+        path.startswith(("/usr/", "/var/", "/boot/", "/home/", "/etc/"))
+
+
+def describe_content(blk):
+    """What is stored on a block device (partition, whole disk, LV, ...)."""
+    if blk.has_encryption():
+        enc = blk.get_encryption()
+        out = {
+            "kind": "encryption",
+            "type": storage.get_encryption_type_name(enc.get_type()),
+            "name": enc.get_name(),
+            "active": bool(enc.is_active()),
+            "label": storage.to_luks(enc).get_label() if storage.is_luks(enc) else "",
+            "uuid": storage.to_luks(enc).get_uuid() if storage.is_luks(enc) else "",
+            "content": describe_content(enc),
+            "new": is_new(enc),
+        }
+        return out
+    if blk.has_blk_filesystem():
+        fs = blk.get_blk_filesystem()
+        out = {
+            "kind": "filesystem",
+            "type": storage.get_fs_type_name(fs.get_type()),
+            "label": fs.get_label(),
+            "uuid": fs.get_uuid(),
+            "mount": mount_info(fs),
+            "devices": [b.get_name() for b in fs.get_blk_devices()],
+            "sid": fs.get_sid(),
+            "new": is_new(fs),
+        }
+        if storage.is_btrfs(fs):
+            out["btrfs"] = fs.get_sid()
+            # the root of a Btrfs mount is usually a subvolume, not the filesystem itself
+            if out["mount"] is None:
+                for sub in storage.to_btrfs(fs).get_btrfs_subvolumes():
+                    if sub.has_mount_point() and sub.get_mount_point().get_path() == "/":
+                        out["mount"] = mount_info(sub)
+                        break
+        return out
+    for child in blk.get_children():
+        if storage.is_lvm_pv(child):
+            pv = storage.to_lvm_pv(child)
+            return {"kind": "lvm-pv", "vg": pv.get_lvm_vg().get_vg_name() if pv.has_lvm_vg() else ""}
+        if storage.is_md(child):
+            return {"kind": "raid-member", "raid": storage.to_md(child).get_name()}
+        if storage.is_bcache(child) or storage.is_bcache_cset(child):
+            return {"kind": "bcache"}
+    return None
+
+
+def describe_partitionable(dev):
+    """A disk, RAID or multipath device with its partitions and free space."""
+    blk = storage.to_blk_device(dev)
+    region = blk.get_region()
+    out = {
+        "sid": blk.get_sid(),
+        "name": blk.get_name(),
+        "size": blk.get_size(),
+        "block_size": region.get_block_size(),
+        "read_only": bool(blk.is_read_only()),
+        "model": model_from_udev(blk),
+        "segments": [],
+        "pt": None,
+        "pt_new": False,
+        "content": None,
+        "in_use": in_use(dev),
+    }
+    if storage.is_disk(dev):
+        disk = storage.to_disk(dev)
+        out["kind"] = "disk"
+        out["transport"] = storage.get_transport_name(disk.get_transport())
+        out["rotational"] = bool(disk.is_rotational())
+        out["nvme"] = bool(disk.is_nvme())
+    elif storage.is_md(dev):
+        md = storage.to_md(dev)
+        out["kind"] = "raid"
+        out["new"] = is_new(md)
+        out["level"] = storage.get_md_level_name(md.get_md_level())
+        out["members"] = sorted(b.get_name() for b in md.get_blk_devices())
+        roles = []
+        dg = md.get_devicegraph()
+        for b in md.get_blk_devices():
+            role, size = "active", b.get_size()
+            try:
+                user = storage.to_md_user(dg.find_holder(b.get_sid(), md.get_sid()))
+                if user.is_faulty():
+                    role = "failed"
+                elif user.is_spare():
+                    role = "spare"
+            except Exception:
+                pass
+            try:
+                planned = not dg.find_holder(b.get_sid(), md.get_sid()).exists_in_probed()
+            except Exception:
+                planned = False
+            roles.append({"name": b.get_name(), "role": role, "size": size, "new": planned})
+        out["member_roles"] = sorted(roles, key=lambda r: r["name"])
+        out["uuid"] = md.get_uuid()
+    elif storage.is_multipath(dev):
+        out["kind"] = "multipath"
+    else:
+        out["kind"] = "other"
+
+    partitionable = storage.to_partitionable(dev)
+    if partitionable.has_partition_table():
+        pt = partitionable.get_partition_table()
+        out["pt"] = storage.get_pt_type_name(pt.get_type())
+        out["pt_new"] = is_new(pt)
+        segments = []
+        for p in pt.get_partitions():
+            r = p.get_region()
+            segments.append({
+                "kind": "partition",
+                "sid": p.get_sid(),
+                "name": p.get_name(),
+                "number": p.get_number(),
+                "type": storage.get_partition_type_name(p.get_type()),
+                "start": r.get_start() * r.get_block_size(),
+                "size": p.get_size(),
+                "id": storage.get_partition_id_name(p.get_id()),
+                "label": p.get_label() if storage.is_gpt(pt) else "",
+                "new": is_new(p),
+                "in_use": in_use(p),
+                "content": describe_content(p) if p.get_type() != storage.PartitionType_EXTENDED else {"kind": "extended"},
+            })
+        for slot in pt.get_unused_partition_slots():
+            r = slot.region
+            size = r.get_length() * r.get_block_size()
+            if size < 1024 * 1024:          # alignment gaps aren't worth showing
+                continue
+            # a slot inside the extended partition overlaps it; keep only top-level gaps
+            start = r.get_start() * r.get_block_size()
+            if any(s.get("type") == "extended" and s["start"] <= start < s["start"] + s["size"] for s in segments) \
+                    and not slot.logical_slot:
+                continue
+            segments.append({"kind": "free", "start": start, "size": size,
+                             "possible": bool(slot.primary_possible or slot.logical_possible)})
+        segments.sort(key=lambda s: (s["start"], s["kind"] != "partition"))
+        out["segments"] = segments
+    else:
+        out["content"] = describe_content(blk)
+    return out
+
+
+def describe_vg(vg):
+    extent = vg.get_extent_size()
+    lvs = []
+    for lv in vg.get_lvm_lvs():
+        lvs.append({
+            "sid": lv.get_sid(),
+            "name": lv.get_name(),
+            "lv_name": lv.get_lv_name(),
+            "size": lv.get_size(),
+            "type": storage.get_lv_type_name(lv.get_lv_type()),
+            "stripes": lv.get_stripes(),
+            "content": describe_content(lv),
+            "in_use": in_use(lv),
+        })
+    lvs.sort(key=lambda x: x["lv_name"])
+    return {
+        "sid": vg.get_sid(),
+        "name": vg.get_vg_name(),
+        "size": vg.get_size(),
+        "extent_size": extent,
+        "free": vg.number_of_free_extents() * extent,
+        "pvs": sorted(pv.get_blk_device().get_name() for pv in vg.get_lvm_pvs() if pv.has_blk_device()),
+        "lvs": lvs,
+    }
+
+
+def describe_btrfs(fs):
+    subvolumes = []
+    top = fs.get_top_level_btrfs_subvolume()
+    default = fs.get_default_btrfs_subvolume()
+    for sub in fs.get_btrfs_subvolumes():
+        if sub.get_sid() == top.get_sid():
+            continue
+        subvolumes.append({
+            "path": sub.get_path(),
+            "id": sub.get_id(),
+            "mount": mount_info(sub),
+            "nocow": bool(sub.is_nocow()),
+            "default": sub.get_sid() == default.get_sid(),
+            "snapshot": bool(sub.has_origin()) or "/.snapshots/" in "/" + sub.get_path(),
+        })
+    subvolumes.sort(key=lambda s: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s["path"])])
+    raid = lambda f: storage.get_btrfs_raid_level_name(f) if f is not None else ""
+    return {
+        "sid": fs.get_sid(),
+        "label": fs.get_label(),
+        "uuid": fs.get_uuid(),
+        "devices": sorted(b.get_name() for b in fs.get_blk_devices()),
+        "data_raid": raid(fs.get_data_raid_level()),
+        "metadata_raid": raid(fs.get_metadata_raid_level()),
+        "mount": mount_info(fs) or next((mount_info(s) for s in fs.get_btrfs_subvolumes()
+                                         if s.has_mount_point() and s.get_mount_point().get_path() == "/"), None),
+        "quota": bool(fs.has_quota()),
+        "subvolumes": subvolumes,
+    }
+
+
+def describe(dg):
+    """The whole layout as plain data for the window."""
+    devices = []
+    for disk in storage.Disk.get_all(dg):
+        devices.append(describe_partitionable(disk))
+    for md in storage.Md.get_all(dg):
+        devices.append(describe_partitionable(md))
+    for cls in ("Multipath", "DmRaid"):          # multipath SAN disks, BIOS "fake" RAID
+        try:
+            for dev in getattr(storage, cls).get_all(dg):
+                devices.append(describe_partitionable(dev))
+        except (AttributeError, TypeError):      # not wrapped in this libstorage-ng version
+            pass
+    devices.sort(key=lambda d: (d["kind"] != "disk", d["name"]))
+    return {
+        "version": VERSION,
+        "devices": devices,
+        "vgs": sorted((describe_vg(vg) for vg in storage.LvmVg.get_all(dg)), key=lambda v: v["name"]),
+        "btrfs": [describe_btrfs(storage.to_btrfs(fs)) for fs in dg.get_all_filesystems() if storage.is_btrfs(fs)],
+    }
+
+
+# ---------------------------------------------------------------- planning changes
+
+
+class Refused(Exception):
+    """A change we won't plan; the message is shown to the user."""
+
+
+FS_TYPES = {
+    "btrfs": storage.FsType_BTRFS, "ext4": storage.FsType_EXT4, "xfs": storage.FsType_XFS,
+    "vfat": storage.FsType_VFAT, "exfat": storage.FsType_EXFAT, "ntfs": storage.FsType_NTFS,
+    "swap": storage.FsType_SWAP,
+}
+
+# Mount points that belong to the running system: never offered for a new filesystem.
+SYSTEM_PATHS = {"/", "/boot", "/usr", "/etc", "/var", "/proc", "/sys", "/dev", "/run", "/tmp",
+                "/bin", "/sbin", "/lib", "/lib64", "/root", "/opt", "/srv", "/.snapshots"}
+
+MIN_PARTITION = 1024 * 1024
+
+
+def short_name(name):
+    return name.replace("/dev/mapper/", "").replace("/dev/", "")
+
+
+def find_blk(dg, name):
+    try:
+        return storage.BlkDevice.find_by_name(dg, name)
+    except Exception:
+        raise Refused(f"{name} wasn't found.")
+
+
+def mount_paths_in_use(dg):
+    paths = {}
+    for fs in dg.get_all_filesystems():
+        for m in [fs] + ([s for s in storage.to_btrfs(fs).get_btrfs_subvolumes()] if storage.is_btrfs(fs) else []):
+            if m.has_mount_point():
+                paths[m.get_mount_point().get_path()] = m
+    return paths
+
+
+def check_mount_path(dg, path, ignore=None):
+    if not path:
+        return
+    if not path.startswith("/") or any(c.isspace() for c in path) or "//" in path or path.endswith("/") \
+            or "/./" in path + "/" or "/../" in path + "/":
+        raise Refused("A mount point is a folder path such as /data or /mnt/backup.")
+    if path in SYSTEM_PATHS or path.startswith(("/proc/", "/sys/", "/dev/", "/run/", "/usr/", "/etc/", "/boot/")) \
+            and path != "/boot/efi":
+        raise Refused(f"{path} belongs to the running system; choose another folder, such as /data.")
+    used = mount_paths_in_use(dg)
+    if path in used and used[path] is not ignore:
+        raise Refused(f"{path} is already used by another filesystem.")
+
+
+def partition_id_for(pt, fs, mount):
+    if mount == "/boot/efi":
+        pid = storage.ID_ESP
+    elif fs == "swap":
+        pid = storage.ID_SWAP
+    elif fs in ("vfat", "exfat", "ntfs"):
+        if storage.is_gpt(pt):
+            pid = storage.ID_WINDOWS_BASIC_DATA
+        else:
+            pid = storage.ID_DOS32 if fs == "vfat" else storage.ID_NTFS
+    else:
+        pid = storage.ID_LINUX
+    return pid if pt.is_partition_id_supported(pid) else storage.ID_LINUX
+
+
+def owner():
+    """(uid, gid) of the person who started the window through pkexec, or None."""
+    try:
+        uid = int(os.environ["PKEXEC_UID"])
+    except (KeyError, ValueError):
+        return None
+    if uid == 0:
+        return None
+    try:
+        import pwd
+        return uid, pwd.getpwuid(uid).pw_gid
+    except (KeyError, ImportError):
+        return uid, uid
+
+
+def make_filesystem(blk, fs, label, mount, chown=None):
+    """Create filesystem `fs` (a FS_TYPES key) on `blk` with optional label and mount point.
+
+    Mounted filesystems are made usable by the person who asked: FAT/exFAT/NTFS
+    get uid=/gid= mount options; for Linux filesystems the mount point is added
+    to `chown`, and its top folder is given to them after the commit."""
+    if fs not in FS_TYPES:
+        raise Refused("Unknown filesystem.")
+    f = blk.create_blk_filesystem(FS_TYPES[fs])
+    if label:
+        if not f.supports_label():
+            raise Refused("This filesystem can't have a label.")
+        if len(label.encode()) > f.max_labelsize():
+            raise Refused(f"The label is too long (at most {f.max_labelsize()} characters).")
+        f.set_label(label)
+    if fs == "swap":
+        mount = "swap"
+    if mount:
+        mp = f.create_mount_point(mount)
+        mp.set_default_mount_by()
+        mp.set_default_mount_options()
+        who = owner()
+        if who and fs in ("vfat", "exfat", "ntfs"):
+            opts = [o for o in mp.get_mount_options() if not o.startswith(("uid=", "gid="))]
+            mp.set_mount_options(storage.VectorString(opts + [f"uid={who[0]}", f"gid={who[1]}"]))
+        elif who and fs != "swap" and chown is not None:
+            chown.append(mount)
+    return f
+
+
+def make_content(blk, a, chown):
+    """Filesystem from request `a` on `blk`, inside LUKS2 if a password is given. Returns words for the plan."""
+    fs = str(a.get("fs", ""))
+    password = a.get("password") or ""
+    mount = str(a.get("mount", "")).strip()
+    label = str(a.get("label", "")).strip()
+    target = blk
+    words = ""
+    if password:
+        if not isinstance(password, str) or len(password) < 8:
+            raise Refused("The encryption password must be at least 8 characters.")
+        base = blk.get_name().replace("/dev/mapper/", "").replace("/dev/", "").replace("/", "_")
+        enc = blk.create_encryption(f"cr_{base}", storage.EncryptionType_LUKS2)
+        enc.set_password(password)
+        enc.set_in_etc_crypttab(bool(mount))       # asked for at startup only if mounted at startup
+        target = enc
+        words = ", encrypted"
+    if fs:
+        make_filesystem(target, fs, label, mount, chown)
+        words = f", {fs}{words}"
+    elif password:
+        raise Refused("Choose a filesystem for the encrypted volume.")
+    return words
+
+
+def prepare_member(blk, part_id):
+    """Empty `blk` so it can become a RAID or LVM member."""
+    refuse_if_in_use(blk, blk.get_name())
+    if storage.is_lvm_lv(blk):
+        raise Refused(f"{blk.get_name()} is a logical volume; use disks, partitions or RAID arrays.")
+    blk.remove_descendants(storage.View_REMOVE)
+    if storage.is_partition(blk):
+        part = storage.to_partition(blk)
+        if part.get_partition_table().is_partition_id_supported(part_id):
+            part.set_id(part_id)
+
+
+def refuse_if_in_use(device, what):
+    reason = in_use(device)
+    if reason:
+        raise Refused(f"{what} is {reason}. Plan an Unmount first; the disk the system runs from "
+                      "can only be changed from a live USB.")
+
+
+class Planner:
+    """Changes are made to libstorage-ng's staging devicegraph; nothing is written until commit()."""
+
+    def __init__(self, st):
+        self.st = st
+        self.ops = []           # what the user asked for, in words
+        self.undo = []          # names of saved staging copies
+        self.chown = []         # per op: mount points of new Linux filesystems to give to the user
+        self.after = []         # per op: mdadm replacements to start once libstorage-ng has committed
+
+    def _save(self, words):
+        name = f"chameleon-undo-{len(self.undo)}"
+        if self.st.exist_devicegraph(name):
+            self.st.remove_devicegraph(name)
+        self.st.copy_devicegraph("staging", name)
+        self.undo.append(name)
+        self.ops.append(words)
+        self.chown.append([])
+        self.after.append([])
+
+    def _drop_last(self):
+        name = self.undo.pop()
+        self.ops.pop()
+        self.chown.pop()
+        self.after.pop()
+        self.st.restore_devicegraph(name)
+        if self.st.exist_devicegraph(name):
+            self.st.remove_devicegraph(name)
+
+    def run(self, op, args):
+        """Apply one change to staging; if it fails, staging is left as it was."""
+        fn = getattr(self, "op_" + str(op).replace("-", "_"), None)
+        if fn is None or op in ("run",):
+            raise Refused("Unknown change.")
+        self._save("")
+        try:
+            words = fn(self.st.get_staging(), args)
+            self.st.get_staging().check()
+        except Exception:
+            self._drop_last()
+            raise
+        self.ops[-1] = words
+
+    def undo_last(self):
+        if self.undo:
+            self._drop_last()
+
+    def discard(self):
+        self.st.get_probed().copy(self.st.get_staging())
+        for name in self.undo:
+            if self.st.exist_devicegraph(name):
+                self.st.remove_devicegraph(name)
+        self.undo, self.ops, self.chown, self.after = [], [], [], []
+
+    def new_owner_paths(self):
+        """Mount points whose top folder goes to the user after commit (still planned and mounted)."""
+        planned = mount_paths_in_use(self.st.get_staging())
+        out = []
+        for paths in self.chown:
+            for path in paths:
+                m = planned.get(path)
+                if m is not None and is_new(m) and path not in out:
+                    out.append(path)
+        return out
+
+    def replacements(self):
+        return [r for steps in self.after for r in steps]
+
+    def _replacing(self, md_name, dev_name):
+        return any(r["raid"] == md_name and dev_name in (r["old"], r["new"]) for r in self.replacements())
+
+    def actions(self):
+        if not self.ops:
+            return []
+        ag = self.st.calculate_actiongraph()
+        out = list(ag.get_commit_actions_as_strings())
+        for r in self.replacements():
+            out.append(f"Copy {r['old']} onto {r['new']} in {r['raid']}; {r['old']} keeps working until the copy "
+                       "finishes, then it is marked failed")
+        return out
+
+    # -- the changes
+
+    def op_create_partition(self, dg, a):
+        disk = find_blk(dg, str(a.get("disk", "")))
+        if not storage.is_partitionable(disk) or not storage.to_partitionable(disk).has_partition_table():
+            raise Refused("Create a partition table on this disk first.")
+        pt = storage.to_partitionable(disk).get_partition_table()
+        start = int(a.get("start", -1))
+        slot = None
+        for s in pt.get_unused_partition_slots():
+            r = s.region
+            if r.get_start() * r.get_block_size() <= start < (r.get_start() + r.get_length()) * r.get_block_size():
+                if slot is None or (s.primary_possible and not slot.primary_possible):
+                    slot = s
+        if slot is None:
+            raise Refused("That free space is no longer there.")
+        if slot.primary_possible and slot.extended_possible and storage.is_msdos(pt) \
+                and not pt.has_extended() and pt.num_primary() == pt.max_primary() - 1:
+            # last primary slot on MS-DOS: make it extended, so the rest of the disk stays usable
+            ext_region = pt.align(storage.Region(slot.region), storage.AlignPolicy_ALIGN_START_AND_END)
+            pt.create_partition(slot.name, ext_region, storage.PartitionType_EXTENDED).set_id(storage.ID_EXTENDED)
+            slot = next(s for s in pt.get_unused_partition_slots() if s.logical_possible)
+            ptype = storage.PartitionType_LOGICAL
+        elif slot.primary_possible:
+            ptype = storage.PartitionType_PRIMARY
+        elif slot.logical_possible:
+            ptype = storage.PartitionType_LOGICAL
+        else:
+            raise Refused("This disk can't hold more partitions here (an MS-DOS table allows 4 primary partitions).")
+        region = storage.Region(slot.region)
+        block = region.get_block_size()
+        size = int(a.get("size", 0))
+        if size:
+            if size < MIN_PARTITION:
+                raise Refused("A partition must be at least 1 MiB.")
+            region.set_length(min(region.get_length(), -(-size // block)))
+        region = pt.align(region, storage.AlignPolicy_ALIGN_START_KEEP_SIZE if size else storage.AlignPolicy_ALIGN_START_AND_END)
+        fs = str(a.get("fs", ""))
+        mount = str(a.get("mount", "")).strip()
+        check_mount_path(dg, mount)
+        p = pt.create_partition(slot.name, region, ptype)
+        p.set_id(partition_id_for(pt, fs, mount) if not a.get("password") else storage.ID_LINUX)
+        words = make_content(p, a, self.chown[-1])
+        return f"Create partition {p.get_name()} ({human_size(p.get_size())}){words}"
+
+    def op_delete_partition(self, dg, a):
+        p = find_blk(dg, str(a.get("name", "")))
+        if not storage.is_partition(p):
+            raise Refused("That isn't a partition.")
+        refuse_if_in_use(p, p.get_name())
+        p = storage.to_partition(p)
+        pt = p.get_partition_table()
+        name = p.get_name()
+        pt.delete_partition(p)
+        return f"Delete partition {name}"
+
+    def op_format(self, dg, a):
+        blk = find_blk(dg, str(a.get("name", "")))
+        refuse_if_in_use(blk, blk.get_name())
+        if storage.is_partitionable(blk) and storage.to_partitionable(blk).has_partition_table():
+            raise Refused("This disk has a partition table; format one of its partitions instead.")
+        fs = str(a.get("fs", ""))
+        mount = str(a.get("mount", "")).strip()
+        check_mount_path(dg, mount)
+        if not fs:
+            raise Refused("Choose a filesystem.")
+        blk.remove_descendants(storage.View_REMOVE)
+        if storage.is_partition(blk):
+            part = storage.to_partition(blk)
+            part.set_id(partition_id_for(part.get_partition_table(), fs, mount) if not a.get("password")
+                        else storage.ID_LINUX)
+        words = make_content(blk, a, self.chown[-1])
+        return f"Format {blk.get_name()} as {words.lstrip(', ')}"
+
+    def op_set_mount(self, dg, a):
+        blk = find_blk(dg, str(a.get("name", "")))
+        if not blk.has_blk_filesystem():
+            raise Refused("There's no filesystem to mount.")
+        fs = blk.get_blk_filesystem()
+        if storage.is_swap(fs):
+            raise Refused("Swap has no mount point.")
+        if in_use(fs):
+            raise Refused(f"It's {in_use(fs)} now. Unmount it first.")
+        mount = str(a.get("mount", "")).strip()
+        check_mount_path(dg, mount, ignore=fs)
+        if fs.has_mount_point():
+            fs.remove_mount_point()
+        if mount:
+            mp = fs.create_mount_point(mount)
+            mp.set_default_mount_by()
+            mp.set_default_mount_options()
+            return f"Mount {blk.get_name()} at {mount}"
+        return f"Don't mount {blk.get_name()}"
+
+    RAID_LEVELS = {"raid0": storage.MdLevel_RAID0, "raid1": storage.MdLevel_RAID1,
+                   "raid5": storage.MdLevel_RAID5, "raid6": storage.MdLevel_RAID6,
+                   "raid10": storage.MdLevel_RAID10}
+
+    def op_create_raid(self, dg, a):
+        level = self.RAID_LEVELS.get(str(a.get("level", "")))
+        if level is None:
+            raise Refused("Choose a RAID level.")
+        names = [str(n) for n in a.get("devices") or []]
+        if len(set(names)) != len(names):
+            raise Refused("A device can only be used once.")
+        members = [find_blk(dg, n) for n in names]
+        for m in members:
+            if storage.is_md(m):
+                raise Refused(f"{m.get_name()} is already a RAID array.")
+            prepare_member(m, storage.ID_RAID)
+        name = storage.Md.find_free_numeric_name(dg)
+        md = storage.Md.create(dg, name)
+        md.set_md_level(level)
+        for m in members:
+            md.add_device(m)
+        need = md.minimal_number_of_devices()
+        if len(members) < need:
+            raise Refused(f"{str(a.get('level')).upper().replace('RAID', 'RAID ')} needs at least {need} devices.")
+        mount = str(a.get("mount", "")).strip()
+        check_mount_path(dg, mount)
+        words = make_content(md, a, self.chown[-1])
+        return f"Create {str(a.get('level')).upper().replace('RAID', 'RAID ')} {name} from " + \
+            ", ".join(short_name(n) for n in names) + words
+
+    def _md(self, dg, name):
+        md = find_blk(dg, name)
+        if not storage.is_md(md):
+            raise Refused("That isn't a RAID array.")
+        return storage.to_md(md)
+
+    def op_add_raid_device(self, dg, a):
+        md = self._md(dg, str(a.get("raid", "")))
+        if md.get_md_level() == storage.MdLevel_RAID0:
+            raise Refused("RAID 0 has no redundancy: a drive can't be added to replace another.")
+        dev = find_blk(dg, str(a.get("device", "")))
+        if storage.is_md(dev) or any(b.get_sid() == dev.get_sid() for b in md.get_blk_devices()):
+            raise Refused(f"{dev.get_name()} can't be added to {md.get_name()}.")
+        smallest = min((b.get_size() for b in md.get_blk_devices()), default=0)
+        if dev.get_size() < smallest:
+            raise Refused(f"{dev.get_name()} ({human_size(dev.get_size())}) is smaller than the array's drives "
+                          f"({human_size(smallest)}); a replacement must be at least as large.")
+        prepare_member(dev, storage.ID_RAID)
+        user = md.add_device(dev)
+        if a.get("spare"):
+            user.set_spare(True)
+            return f"Add {short_name(dev.get_name())} to {md.get_name()} as a hot spare"
+        return f"Add {short_name(dev.get_name())} to {md.get_name()}"
+
+    def op_remove_raid_device(self, dg, a):
+        md = self._md(dg, str(a.get("raid", "")))
+        dev = find_blk(dg, str(a.get("device", "")))
+        if not any(b.get_sid() == dev.get_sid() for b in md.get_blk_devices()):
+            raise Refused(f"{dev.get_name()} isn't part of {md.get_name()}.")
+        if dev.exists_in_probed():
+            user = storage.to_md_user(dg.find_holder(dev.get_sid(), md.get_sid()))
+            if not (user.is_spare() or user.is_faulty()
+                    or md_member_state(md.get_name(), dev.get_name()) in ("faulty", "spare")):
+                raise Refused(f"{dev.get_name()} is an active drive of {md.get_name()}. Only spare or failed "
+                              "drives can be removed; a drive that was unplugged is dropped by the array itself.")
+        if self._replacing(md.get_name(), dev.get_name()):
+            raise Refused(f"{dev.get_name()} is part of a planned replacement. Undo that first.")
+        md.remove_device(dev)
+        return f"Remove {short_name(dev.get_name())} from {md.get_name()}"
+
+    def op_replace_raid_device(self, dg, a):
+        """Copy an active drive onto another one while it keeps working (mdadm --replace)."""
+        md = self._md(dg, str(a.get("raid", "")))
+        if md.get_md_level() == storage.MdLevel_RAID0:
+            raise Refused("RAID 0 has no redundancy, so its drives can't be replaced this way.")
+        if not md.exists_in_probed():
+            raise Refused(f"{md.get_name()} is only planned; create it first.")
+        old = find_blk(dg, str(a.get("old", "")))
+        new = find_blk(dg, str(a.get("new", "")))
+        members = {b.get_sid(): b for b in md.get_blk_devices()}
+        if old.get_sid() not in members or not old.exists_in_probed():
+            raise Refused(f"{old.get_name()} isn't a working drive of {md.get_name()}.")
+        user = storage.to_md_user(dg.find_holder(old.get_sid(), md.get_sid()))
+        if user.is_spare() or user.is_faulty() or md_member_state(md.get_name(), old.get_name()) \
+                in ("faulty", "spare", "replacement", "want_replacement"):
+            raise Refused(f"{old.get_name()} isn't an active drive of {md.get_name()}; "
+                          "only a working drive can be replaced.")
+        if md_degraded(md.get_name()):
+            raise Refused(f"{md.get_name()} is degraded. Use Add Drive to rebuild it first.")
+        if old.get_sid() == new.get_sid() or self._replacing(md.get_name(), old.get_name()) \
+                or self._replacing(md.get_name(), new.get_name()):
+            raise Refused("That drive is already part of a planned replacement.")
+        if new.get_size() < old.get_size():
+            raise Refused(f"{new.get_name()} ({human_size(new.get_size())}) is smaller than "
+                          f"{old.get_name()} ({human_size(old.get_size())}).")
+        if new.get_sid() in members:
+            holder = storage.to_md_user(dg.find_holder(new.get_sid(), md.get_sid()))
+            if not holder.is_spare():
+                raise Refused(f"{new.get_name()} is already a working drive of {md.get_name()}.")
+            how = ""
+        else:
+            if storage.is_md(new):
+                raise Refused(f"{new.get_name()} can't be used as a replacement.")
+            prepare_member(new, storage.ID_RAID)
+            md.add_device(new).set_spare(True)
+            how = " (added as a spare first)"
+        self.after[-1].append({"raid": md.get_name(), "old": old.get_name(), "new": new.get_name()})
+        return f"Replace {short_name(old.get_name())} in {md.get_name()} with {short_name(new.get_name())}{how}"
+
+    def op_delete_raid(self, dg, a):
+        md = find_blk(dg, str(a.get("name", "")))
+        if not storage.is_md(md):
+            raise Refused("That isn't a RAID array.")
+        refuse_if_in_use(md, md.get_name())
+        name = md.get_name()
+        if any(r["raid"] == name for r in self.replacements()):
+            raise Refused(f"{name} has a planned drive replacement. Undo that first.")
+        md.remove_descendants(storage.View_REMOVE)
+        dg.remove_device(md)
+        return f"Delete RAID {name}"
+
+    def op_create_vg(self, dg, a):
+        name = str(a.get("name", "")).strip()
+        if not storage.LvmVg.is_valid_vg_name(name):
+            raise Refused("A volume group name uses letters, digits, '_' , '-', '.' and '+', e.g. data.")
+        if any(v.get_vg_name() == name for v in storage.LvmVg.get_all(dg)):
+            raise Refused(f"There's already a volume group called {name}.")
+        names = [str(n) for n in a.get("devices") or []]
+        if not names or len(set(names)) != len(names):
+            raise Refused("Choose at least one device.")
+        members = [find_blk(dg, n) for n in names]
+        for m in members:
+            prepare_member(m, storage.ID_LVM)
+        vg = storage.LvmVg.create(dg, name)
+        for m in members:
+            vg.add_lvm_pv(m)
+        return f"Create volume group {name} on " + ", ".join(short_name(n) for n in names)
+
+    def _vg(self, dg, name):
+        for vg in storage.LvmVg.get_all(dg):
+            if vg.get_vg_name() == name:
+                return vg
+        raise Refused(f"Volume group {name} wasn't found.")
+
+    def op_create_lv(self, dg, a):
+        vg = self._vg(dg, str(a.get("vg", "")))
+        name = str(a.get("name", "")).strip()
+        if not storage.LvmLv.is_valid_lv_name(name):
+            raise Refused("A volume name uses letters, digits, '_', '-', '.' and '+', e.g. media.")
+        if any(lv.get_lv_name() == name for lv in vg.get_lvm_lvs()):
+            raise Refused(f"There's already a volume called {name} in {vg.get_vg_name()}.")
+        free = vg.number_of_free_extents() * vg.get_extent_size()
+        size = int(a.get("size", 0)) or free
+        extent = vg.get_extent_size()
+        size = min(free, -(-size // extent) * extent)
+        if size <= 0:
+            raise Refused(f"{vg.get_vg_name()} has no free space left.")
+        mount = str(a.get("mount", "")).strip()
+        check_mount_path(dg, mount)
+        lv = vg.create_lvm_lv(name, storage.LvType_NORMAL, size)
+        words = make_content(lv, a, self.chown[-1])
+        return f"Create volume {vg.get_vg_name()}/{name} ({human_size(size)}){words}"
+
+    def op_delete_lv(self, dg, a):
+        lv = find_blk(dg, str(a.get("name", "")))
+        if not storage.is_lvm_lv(lv):
+            raise Refused("That isn't a logical volume.")
+        refuse_if_in_use(lv, lv.get_name())
+        lv = storage.to_lvm_lv(lv)
+        name = lv.get_name()
+        lv.get_lvm_vg().delete_lvm_lv(lv)
+        return f"Delete volume {name}"
+
+    def op_delete_vg(self, dg, a):
+        vg = self._vg(dg, str(a.get("name", "")))
+        refuse_if_in_use(vg, f"Volume group {vg.get_vg_name()}")
+        name = vg.get_vg_name()
+        pvs = list(vg.get_lvm_pvs())
+        vg.remove_descendants(storage.View_REMOVE)
+        dg.remove_device(vg)
+        for pv in pvs:
+            dg.remove_device(pv)
+        return f"Delete volume group {name}"
+
+    def op_unmount(self, dg, a):
+        blk = find_blk(dg, str(a.get("name", "")))
+        if not blk.has_blk_filesystem():
+            raise Refused("There's no filesystem to unmount.")
+        fs = blk.get_blk_filesystem()
+        if not fs.has_mount_point() or not fs.get_mount_point().is_active():
+            raise Refused("It isn't mounted.")
+        mp = fs.get_mount_point()
+        path = mp.get_path()
+        if is_system_path(path):
+            raise Refused(f"{path} is part of the running system and can't be unmounted here.")
+        if path == "swap":
+            mp.set_active(False)
+            return f"Turn off swap on {blk.get_name()}"
+        mp.set_active(False)
+        return f"Unmount {blk.get_name()} from {path}"
+
+    def op_new_partition_table(self, dg, a):
+        disk = find_blk(dg, str(a.get("disk", "")))
+        if not storage.is_partitionable(disk):
+            raise Refused("This device can't have a partition table.")
+        refuse_if_in_use(disk, disk.get_name())
+        kind = {"gpt": storage.PtType_GPT, "msdos": storage.PtType_MSDOS}.get(str(a.get("type", "gpt")))
+        if kind is None:
+            raise Refused("Unknown partition table type.")
+        disk.remove_descendants(storage.View_REMOVE)
+        storage.to_partitionable(disk).create_partition_table(kind)
+        return f"New {'GPT' if kind == storage.PtType_GPT else 'MS-DOS'} partition table on {disk.get_name()} (erases it)"
+
+
+def md_sysfs(md_name):
+    """/sys/block/mdN/md for an array name such as /dev/md0 or /dev/md/data."""
+    real = os.path.realpath(md_name)
+    return f"/sys/block/{os.path.basename(real)}/md"
+
+
+def md_member_state(md_name, dev_name):
+    """The kernel's live state of one member: in_sync, spare, faulty, replacement, want_replacement…"""
+    if not LIVE:
+        return ""
+    try:
+        dev = os.path.basename(os.path.realpath(dev_name))
+        with open(f"{md_sysfs(md_name)}/dev-{dev}/state") as f:
+            words = f.read().split(",")
+    except OSError:
+        return ""
+    words = [w.strip() for w in words]
+    for w in ("faulty", "replacement", "want_replacement", "spare"):
+        if w in words:
+            return w
+    return words[0] if words else ""
+
+
+def md_degraded(md_name):
+    if not LIVE:
+        return False
+    try:
+        with open(f"{md_sysfs(md_name)}/degraded") as f:
+            return int(f.read().strip() or 0) > 0
+    except (OSError, ValueError):
+        return False
+
+
+def start_replacements(replacements):
+    """Start mdadm --replace for each planned replacement; returns error text or ""."""
+    for r in replacements:
+        reply({"ok": True, "cmd": "progress",
+               "text": f"Starting to copy {r['old']} onto {r['new']} in {r['raid']}"})
+        try:
+            res = subprocess.run(["mdadm", r["raid"], "--replace", r["old"], "--with", r["new"]],
+                                 capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"mdadm couldn't be run: {e}"
+        if res.returncode != 0:
+            return (res.stderr or res.stdout).strip() or f"mdadm failed ({res.returncode})"
+    return ""
+
+
+def give_to_user(paths):
+    """Make the top folder of brand-new, mounted Linux filesystems belong to the user."""
+    who = owner()
+    if not who:
+        return
+    for path in paths:
+        try:
+            if not os.path.ismount(path):
+                continue
+            # only a fresh filesystem: nothing in it but lost+found
+            if set(os.listdir(path)) - {"lost+found"}:
+                continue
+            os.chown(path, who[0], who[1])
+            reply({"ok": True, "cmd": "progress", "text": f"{path} now belongs to you"})
+        except OSError as e:
+            reply({"ok": True, "cmd": "progress", "text": f"Couldn't give {path} to you: {e}"})
+
+
+class CommitProgress(storage.CommitCallbacksV2):
+    """Send each step to the window while changes are written; stop at the first error."""
+
+    def __init__(self):
+        super().__init__()
+        self.errors = []
+
+    def begin(self):
+        pass
+
+    def end(self):
+        pass
+
+    def begin_action(self, action):
+        pass
+
+    def end_action(self, action):
+        pass
+
+    def message(self, message):
+        reply({"ok": True, "cmd": "progress", "text": str(message)})
+
+    def error(self, message, what):
+        self.errors.append(f"{message} {what}".strip())
+        return False                         # stop: don't carry on after a failed step
+
+
+# ---------------------------------------------------------------- health
+
+
+def _raw(table, attr_id):
+    for row in table:
+        if row.get("id") == attr_id:
+            raw = row.get("raw", {})
+            return raw.get("value")
+    return None
+
+
+def summarise_smart(data):
+    """Turn `smartctl -j -a` output into a short health summary."""
+    out = {"available": False, "status": "unknown", "problems": [], "facts": []}
+    # who the drive is: shown even when it reports no health data
+    for key, label in (("serial_number", "Serial number"), ("firmware_version", "Firmware")):
+        value = str((data or {}).get(key) or "").strip()
+        if value:
+            out["facts"].append((label, value))
+    if not data or data.get("smart_support", {}).get("available") is False:
+        out["reason"] = "This drive doesn't report health data (common for USB drives)."
+        return out
+    passed = data.get("smart_status", {}).get("passed")
+    if passed is None and "nvme_smart_health_information_log" not in data \
+            and "ata_smart_attributes" not in data:
+        messages = [m.get("string", "") for m in data.get("smartctl", {}).get("messages", [])]
+        out["reason"] = messages[0] if messages else "No health data."
+        return out
+    out["available"] = True
+    problems = out["problems"]
+    facts = out["facts"]
+    if passed is False:
+        problems.append("The drive's own self-assessment FAILED: back up your data and replace it.")
+    temp = data.get("temperature", {}).get("current")
+    if temp is not None:
+        facts.append(("Temperature", f"{temp} °C"))
+    hours = data.get("power_on_time", {}).get("hours")
+    if hours is not None:
+        facts.append(("Powered on", f"{hours:,} hours ({hours / 24 / 365:.1f} years)"))
+    nvme = data.get("nvme_smart_health_information_log")
+    if nvme:
+        used = nvme.get("percentage_used")
+        if used is not None:
+            facts.append(("Wear", f"{used}% of rated life used"))
+            if used >= 90:
+                problems.append(f"The drive has used {used}% of its rated life.")
+        spare = nvme.get("available_spare")
+        threshold = nvme.get("available_spare_threshold")
+        if spare is not None:
+            facts.append(("Spare blocks", f"{spare}% left"))
+            if threshold is not None and spare <= threshold:
+                problems.append("The drive is running out of spare blocks.")
+        media = nvme.get("media_errors")
+        if media:
+            facts.append(("Media errors", f"{media:,}"))
+            problems.append(f"The drive has recorded {media:,} media errors.")
+        if nvme.get("critical_warning"):
+            problems.append("The drive reports a critical warning.")
+        written = nvme.get("data_units_written")
+        if written:
+            facts.append(("Written", human_size(written * 512000)))
+    table = data.get("ata_smart_attributes", {}).get("table", [])
+    for attr_id, label in ((5, "Reallocated sectors"), (197, "Sectors waiting to be reallocated"),
+                           (198, "Unreadable sectors")):
+        value = _raw(table, attr_id)
+        if value is not None:
+            facts.append((label, f"{value:,}"))
+            if value > 0:
+                problems.append(f"{label}: {value:,}. The drive may be failing; keep a backup.")
+    # SSD life: normalised value of Wear_Leveling_Count (177) or a *Life* attribute
+    for row in table:
+        if row.get("id") == 177 or (row.get("id") in (231, 233) and "life" in row.get("name", "").lower()):
+            facts.append(("Life left", f"{row.get('value')}%"))
+            break
+    out["status"] = "problem" if problems else "good"
+    return out
+
+
+def human_size(n):
+    units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    n = float(n)
+    for u in units:
+        if n < 1024 or u == units[-1]:
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def disk_health(name, known):
+    if name not in known:
+        return {"available": False, "status": "unknown", "problems": [], "facts": [],
+                "reason": "Unknown disk."}
+    try:
+        res = subprocess.run(["smartctl", "-j", "-a", name], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return {"available": False, "status": "unknown", "problems": [], "facts": [],
+                "reason": "Install smartmontools to see drive health."}
+    except subprocess.TimeoutExpired:
+        return {"available": False, "status": "unknown", "problems": [], "facts": [],
+                "reason": "The drive didn't answer in time."}
+    try:
+        data = json.loads(res.stdout or "{}")
+    except ValueError:
+        data = {}
+    return summarise_smart(data)
+
+
+# ---------------------------------------------------------------- main loop
+
+
+# Replies go to the real stdout; anything else printed there (libstorage-ng,
+# SWIG warnings) is sent to stderr so it can't break the reply stream.
+_replies = sys.stdout
+
+
+def protect_stdout():
+    global _replies
+    _replies = os.fdopen(os.dup(1), "w", buffering=1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+
+
+_reply_lock = threading.Lock()
+
+
+def reply(obj):
+    with _reply_lock:              # health checks reply from a background thread
+        _replies.write(json.dumps(obj) + "\n")
+        _replies.flush()
+
+
+def main(argv):
+    devicegraph = mockup = None
+    args = list(argv[1:])
+    while args:
+        a = args.pop(0)
+        if a == "--devicegraph" and args:
+            devicegraph = args.pop(0)
+        elif a == "--mockup" and args:
+            mockup = args.pop(0)
+        elif a == "--version":
+            print(VERSION)
+            return 0
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    preview = bool(devicegraph or mockup)
+    global LIVE
+    LIVE = not preview
+    protect_stdout()
+    st = planner = None
+    warnings = []
+    known_disks = set()
+
+    def plan_reply(cmd):
+        layout = describe(st.get_staging())
+        layout["preview"] = preview
+        layout["warnings"] = warnings
+        return {"ok": True, "cmd": cmd, "layout": layout, "ops": list(planner.ops),
+                "actions": planner.actions()}
+
+    reply({"ok": True, "hello": VERSION, "preview": preview})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = {}
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("bad request")
+            cmd = req.get("cmd")
+            if cmd == "quit":
+                break
+            if cmd == "probe":
+                if st is None or req.get("again"):
+                    st = planner = None
+                    callbacks = ProbeWarnings()
+                    st = open_storage(devicegraph, mockup, callbacks)
+                    warnings = callbacks.warnings
+                    planner = Planner(st)
+                probed = describe(st.get_probed())
+                known_disks = {d["name"] for d in probed["devices"] if d["kind"] == "disk"}
+                reply(plan_reply("probe"))
+            elif cmd == "health_all":
+                if not preview:
+                    disks = sorted(known_disks)
+
+                    def check_all(disks=disks, known=set(known_disks)):
+                        for disk in disks:
+                            try:
+                                health = disk_health(disk, known)
+                            except Exception as e:
+                                health = {"available": False, "status": "unknown", "problems": [],
+                                          "facts": [], "reason": str(e)}
+                            reply({"ok": True, "cmd": "health", "disk": disk, "health": health})
+                    threading.Thread(target=check_all, daemon=True).start()
+            elif cmd == "health":
+                disk = str(req.get("disk", ""))
+                if preview:
+                    health = {"available": False, "status": "unknown", "problems": [], "facts": [],
+                              "reason": "Drive health isn't read in preview mode."}
+                else:
+                    health = disk_health(disk, known_disks)
+                reply({"ok": True, "cmd": "health", "disk": disk, "health": health})
+            elif cmd in ("change", "undo", "discard"):
+                if planner is None:
+                    raise Refused("The disks haven't been read yet.")
+                if cmd == "change":
+                    planner.run(req.get("op"), req.get("args") or {})
+                elif cmd == "undo":
+                    planner.undo_last()
+                else:
+                    planner.discard()
+                reply(plan_reply(cmd))
+            elif cmd == "commit":
+                if planner is None or not planner.ops:
+                    raise Refused("There are no changes to apply.")
+                if preview:
+                    raise Refused("This is a preview of a saved layout: changes can't be applied to it.")
+                if req.get("confirm") is not True:
+                    raise Refused("Not confirmed.")
+                progress = CommitProgress()
+                give = planner.new_owner_paths()
+                replacements = planner.replacements()
+                try:
+                    st.commit(storage.CommitOptions(False), progress)
+                    ok, message = True, ""
+                except Exception as e:
+                    ok, message = False, "; ".join(progress.errors) or str(e)
+                if ok:
+                    give_to_user(give)
+                    message = start_replacements(replacements)
+                    ok = not message
+                # read the disks again either way, so the window shows what's really there now
+                callbacks = ProbeWarnings()
+                st.probe(callbacks)
+                warnings = callbacks.warnings
+                planner = Planner(st)
+                out = plan_reply("commit")
+                out["ok"], out["message"] = ok, message
+                reply(out)
+            else:
+                reply({"ok": False, "cmd": cmd, "error": "unknown request"})
+        except Refused as e:
+            reply({"ok": False, "cmd": req.get("cmd") if isinstance(req, dict) else None,
+                   "error": "refused", "message": str(e)})
+        except storage.LockException:
+            reply({"ok": False, "cmd": req.get("cmd"), "error": "locked",
+                   "message": "Another partitioning tool (such as YaST) is running. Close it and try again."})
+        except Exception as e:     # report, keep running
+            reply({"ok": False, "cmd": req.get("cmd") if isinstance(req, dict) else None,
+                   "error": type(e).__name__, "message": str(e)})
+    return 0
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0 and "--devicegraph" not in sys.argv and "--mockup" not in sys.argv:
+        print("chameleon-partitioner-helper: run it through pkexec, or use --devicegraph FILE", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(main(sys.argv))
