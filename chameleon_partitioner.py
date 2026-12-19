@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-VERSION = "0.1"
+VERSION = "0.1.1"
 APP_NAME = "Chameleon Partitioner"
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALLED_HELPER = "/usr/libexec/chameleon-partitioner/chameleon-partitioner-helper"

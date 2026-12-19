@@ -331,6 +331,15 @@ class Planning(unittest.TestCase):
         self.pl.run("add_raid_device", {"raid": "/dev/md0", "device": "/dev/sdf"})
         self.assertEqual(self.pl.ops[-1], "Add sdf to /dev/md0")
 
+    def test_delete_what_a_deleted_volume_group_sat_on(self):
+        # mounted volumes on sda1 (LUKS > LVM "data"): unmount, delete the group, then what it sat on
+        self.refused("delete_partition", {"name": "/dev/sda1"}, "mounted at")
+        for lv in ("/dev/data/media", "/dev/data/backup"):
+            self.pl.run("unmount", {"name": lv})
+        self.pl.run("delete_vg", {"name": "data"})
+        self.pl.run("delete_partition", {"name": "/dev/sda1"})
+        self.assertTrue(any(a.startswith("Unmount") for a in self.pl.actions()))
+
     def test_raid_replace_drive(self):
         self.refused("replace_raid_device", {"raid": "/dev/md0", "old": "/dev/sdb1", "new": "/dev/sde"}, "smaller")
         self.refused("replace_raid_device", {"raid": "/dev/md0", "old": "/dev/sdf", "new": "/dev/sdb1"},

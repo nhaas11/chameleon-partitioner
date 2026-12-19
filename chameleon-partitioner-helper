@@ -35,7 +35,7 @@ import threading
 
 import storage
 
-VERSION = "0.1"
+VERSION = "0.1.1"
 LIVE = True        # read live RAID state from /sys; off for saved layouts (preview, tests)
 
 
@@ -157,8 +157,9 @@ def in_use(device):
         if storage.is_mount_point(d):
             mp = storage.to_mount_point(d)
             if mp.is_active():
-                # an unmount planned in staging frees it (the commit unmounts first)
-                if staging.device_exists(mp.get_sid()) and \
+                # an unmount planned in staging frees it (the commit unmounts first); so does a mount
+                # point gone from staging: its device was deleted in the plan, which needed an unmount first
+                if not staging.device_exists(mp.get_sid()) or \
                         not storage.to_mount_point(staging.find_device(mp.get_sid())).is_active():
                     continue
                 paths.append(mp.get_path())
